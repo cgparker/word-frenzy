@@ -338,7 +338,7 @@ input.lvlnum{width:84px;padding:8px 6px;}
 <script>
 "use strict";
 
-var APP_VERSION = "v1.43 (2026-12-08)";
+var APP_VERSION = "v1.44 (2026-12-08)";
 
 var STRUGGLE_SOFT = 3, STRUGGLE_HARD = 5, STRUGGLE_DECK_MAX = 4, CONF_MIN = 6, STUCK_ROUNDS = 2;
 function isStuck(w){ return (state.stuck ? (state.stuck[w] || 0) : 0) >= STUCK_ROUNDS; }
@@ -770,7 +770,8 @@ function ensureAudio(){
   if(!AC){
     try{ AC = new (window.AudioContext || window.webkitAudioContext)(); }catch(e){}
   }
-  if(AC && AC.state === "suspended") AC.resume();
+  if(AC && AC.state !== "running"){ try{ AC.resume(); }catch(e){} }
+  unlockVoiceEl();
 }
 function tone(f, d, t0, type, v){
   if(!AC) return;
@@ -900,6 +901,7 @@ function clipFor(text, rate, word){
   return null;
 }
 function stopClips(){
+  if(voiceEl && voiceElFin){ try{ voiceEl.pause(); }catch(e){} voiceElFin(true); }
   var list = clipSrcs; clipSrcs = [];
   list.forEach(function(x){ try{ x.onended = null; x.stop(); }catch(e){} if(x._fin) x._fin(); });
 }
@@ -912,10 +914,73 @@ function clipReady(){
   if(!IS_IOS) return Promise.resolve();
   return micIdle().then(function(){ if(!wantListen) setSession("playback"); });
 }
+/* iOS can leave the audio engine "interrupted" (a notification, a call, switching apps).
+   Try to wake it; if it will not run, play the same clip through a plain audio element,
+   which iOS also treats as media (ignores the silent switch). */
+function acRunning(){
+  if(!AC) return Promise.resolve(false);
+  if(AC.state === "running") return Promise.resolve(true);
+  try{ AC.resume(); }catch(e){}
+  return new Promise(function(res){
+    var t = 0;
+    (function chk(){
+      if(AC.state === "running") return res(true);
+      if((t += 50) >= 400) return res(false);
+      setTimeout(chk, 50);
+    })();
+  });
+}
+var voiceEl = null, voiceElFin = null;
+function getVoiceEl(){
+  if(!voiceEl){ try{ voiceEl = new Audio(); voiceEl.setAttribute("playsinline", ""); voiceEl.preload = "auto"; }catch(e){ voiceEl = null; } }
+  return voiceEl;
+}
+/* Called inside taps so the element is allowed to play later without one */
+function unlockVoiceEl(){
+  var el = getVoiceEl();
+  if(!el || el._unlocked || voiceElFin) return;
+  try{
+    el.src = silentWavUrl();
+    var pr = el.play(); el._unlocked = true;
+    if(pr && pr.catch) pr.catch(function(){ el._unlocked = false; });
+  }catch(e){}
+}
+function playEl(p, onstart){
+  var el = getVoiceEl();
+  if(!el) return Promise.resolve(false);
+  stopClips();
+  return new Promise(function(resolve){
+    var done = false, started = false;
+    var fin = function(ok){
+      if(done) return; done = true;
+      el.onended = el.onerror = el.onloadedmetadata = null;
+      if(voiceElFin === fin) voiceElFin = null;
+      resolve(ok);
+    };
+    voiceElFin = fin;
+    el.onended = function(){ fin(true); };
+    el.onerror = function(){ fin(started); };
+    el.onloadedmetadata = function(){ if(isFinite(el.duration)) setTimeout(function(){ fin(true); }, el.duration * 1000 + 1500); };
+    try{
+      el.src = CLIP_BASE + p + ".mp3";
+      var pr = el.play();
+      var go = function(){ started = true; if(onstart){ try{ onstart(); }catch(se){} } };
+      if(pr && pr.then) pr.then(go, function(){ fin(false); }); else go();
+    }catch(e){ fin(false); }
+    setTimeout(function(){ fin(started); }, 9000);
+  });
+}
 function playClip(p, onstart){
   return Promise.race([loadClip(p), wait(4000).then(function(){ return null; })]).then(function(buf){
-    if(!buf || !AC) return false;
-    if(AC.state === "suspended"){ try{ AC.resume(); }catch(e){} }
+    if(!buf || !AC) return playEl(p, onstart);
+    return acRunning().then(function(ok){
+      if(!ok) return playEl(p, onstart);
+      return playBuf(buf, onstart);
+    });
+  });
+}
+function playBuf(buf, onstart){
+  {
     stopClips();
     if(window.speechSynthesis && (speechSynthesis.speaking || speechSynthesis.pending)){ try{ speechSynthesis.cancel(); }catch(e){} }
     return new Promise(function(resolve){
@@ -934,7 +999,7 @@ function playClip(p, onstart){
       if(onstart){ try{ onstart(); }catch(se){} }
       setTimeout(fin, buf.duration * 1000 + 1500);
     });
-  });
+  }
 }
 function speak(text, rate, onstart, word){
   var p = clipFor(text, rate, word);
@@ -1849,7 +1914,7 @@ function finishRun(){
   dl.className = "doneline";
   void dl.offsetWidth;
   dl.className = "doneline cheer";
-  $("doneSub").textContent = (starCount === 3 && !missedList.length) ? "All " + deckSize() + " cards on the first try!" : (missedList.length ? "Tricky words this round: " + missedList.slice(0, 6).join(", ") : "");
+  $("doneSub").textContent = (starCount === 3 && !missedList.length) ? "All " + deckSize() + " cards on the first try!" : (missedList.length ? "Tricky words this round: " + missedList.slice(0, 6).join(", ") + "." : "");
 
   var halved = {};
   for(var m in state.miss){ var h = Math.floor(state.miss[m] / 2); if(h > 0) halved[m] = h; }
